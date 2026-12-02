@@ -125,3 +125,7 @@ autoload -Uz compinit && compinit
 - **Linux／macOS 的差異**交給 `python3` 處理（逾時、行程群組、真實路徑、檔案權限）；shell 部分只用 POSIX 工具。macOS 上的行為還沒驗證過。
 - **使用條款**：codex-as 只是切換這台電腦上 codex 讀哪一份登入資料，不會檢查你的用法是否符合 OpenAI 的條款。OpenAI 的使用條款禁止把帳號給任何其他人使用，也禁止試圖規避用量限制（rate limit）。請自行確認，不要用多個帳號輪流來規避用量額度。使用條款：https://openai.com/policies/row-terms-of-use/
 - `rm` 會列出隨帳號資料夾一起消失的附件與產生圖片的數量；`~/.codex` 裡共用的紀錄和設定一律不動。
+
+## 授權
+
+MIT，見 [LICENSE](LICENSE)。

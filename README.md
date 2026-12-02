@@ -210,3 +210,7 @@ Things that may surprise you, and what to do about them.
 - **Terms of use**: codex-as only switches which login data codex reads on this machine. It does not check whether your usage complies with OpenAI's terms. OpenAI's Terms of Use forbid making your account available to anyone else and forbid attempts to circumvent rate limits. Please check them yourself, and do not rotate between several accounts to get around your usage quota. Terms of Use: https://openai.com/policies/row-terms-of-use/
 - `rm` lists the number of attachments and generated images that disappear with the account
   folder; shared history and config in `~/.codex` are never touched.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
