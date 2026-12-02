@@ -1,3 +1,123 @@
 # codex-as
 
-Run Codex CLI under one of several accounts, by name. Work in progress.
+Run OpenAI Codex CLI under several accounts, picked by account name, with one shared
+configuration and conversation history.
+
+```bash
+codex-as list                    # accounts and login status (reads auth.json only, no network)
+codex-as usage [name...]         # 5h / weekly rate-limit usage % and reset time per account
+codex-as add <name> [login args] # create account and sign in; also re-login. e.g. --device-auth on SSH hosts
+codex-as <name> [codex args]     # start codex as <name>, e.g. codex-as alice resume
+codex-as rename [-y] <old> <new> # rename an account (not the default one)
+codex-as default                 # show the default account (the one plain `codex` uses)
+codex-as logout <name>           # sign out, keep the account
+codex-as rm [-y] <name>          # remove the account entirely (asks first unless -y)
+```
+
+Tab completion covers subcommands and account names. `codex-as default <name>` (switching
+which account plain `codex` uses) is **not** supported in this version.
+
+## Install
+
+```bash
+git clone https://github.com/ijustwanthighergrade/codex-as.git
+./codex-as/install.sh
+```
+
+Requires `bash`, `python3` (3.9 or newer) and `codex` on `PATH`. Linux and macOS only:
+on Windows (Git Bash / MSYS / Cygwin) `codex-as` exits immediately without touching anything.
+Tab completion needs bash-completion. The script runs on macOS's stock bash 3.2.
+
+On macOS, `install.sh` also installs a zsh completion: if Homebrew is present it lands in
+its `site-functions`; otherwise it goes to `~/.local/share/zsh/site-functions` and that
+directory has to be put on `fpath` in `~/.zshrc`:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"     # if ~/.local/bin is not on PATH yet
+fpath=(~/.local/share/zsh/site-functions $fpath)
+autoload -Uz compinit && compinit
+```
+
+## How it works
+
+- One folder per account under `~/.codex-accounts/<name>/`, selected by setting `CODEX_HOME`
+  to it. Only an explicit allow-list is shared (symlinks into `~/.codex`): `config.toml`,
+  `*.config.toml`, `.env`, `environments.toml`, `AGENTS.md`, `AGENTS.override.md`, `hooks.json`,
+  `rules`, `agents`, `skills`, `themes`, `sessions`, `archived_sessions`, `history.jsonl`,
+  `thread-writer-locks`. Everything else (`auth.json`, `.credentials.json`, `*.sqlite*`,
+  `plugins`, `worktrees`, `session_index.jsonl`, attachments, daemon files) stays per account,
+  so a file codex adds in the future is private by default.
+- codex-as never copies or moves credentials. Each account logs in on its own
+  (`codex-as add <name>`).
+- The **default account** is whatever entry in `~/.codex-accounts/` is the same folder as
+  `~/.codex` (checked with `os.path.samefile`, never by name). Initially a symlink named after
+  `$USER` (or `CODEX_AS_DEFAULT`) is created. It runs plain `codex` semantics: no `CODEX_HOME`,
+  no extra `-c`. It cannot be renamed, logged out or removed through this tool
+  (use `codex logout` for the default).
+- Every call to `codex` goes through one function that builds the environment:
+  `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, `CODEX_SQLITE_HOME`, `OPENAI_FEDERATION_RULE_ID`,
+  `OPENAI_IDENTITY_TOKEN_FILE`, `OPENAI_IDENTITY_TOKEN_SOURCE`, `OPENAI_SPIFFE_AUDIENCE` and
+  `OPENAI_SPIFFE_ID` are removed (they would take precedence over the account's `auth.json`);
+  `OPENAI_API_KEY` is left alone. Non-default accounts get `CODEX_HOME=<account folder>`,
+  `-c cli_auth_credentials_store=file` and `-c mcp_oauth_credentials_store=file`.
+- Starting an account adds `--no-daemon` (except for `queue`, `app-server`, `remote-control`),
+  so a background codex daemon that was started in some other environment is never reused.
+  Non-default accounts do not use the daemon anyway because of the `-c` flags.
+- `login` / `logout` are refused in `codex-as <name> ...` arguments (`codex-as alice -c x=y login`
+  too): use `codex-as add` / `codex-as logout`. MCP server login must be written `mcp login <server>`.
+- `rename`, `logout`, `rm` and re-login (`add` on an existing account) stop that account's daemon
+  first (`codex app-server daemon stop`) and ask you to close its codex windows.
+- Every account has a lock (`~/.codex-accounts/.lock-<name>`, the default account always
+  `.lock-@default`). `add`, `rename`, `logout`, `rm` take it; starting an account only checks it;
+  `usage` prints `locked` for a locked account. A stale lock (its process is gone) is reported but
+  never removed automatically.
+- `usage` starts one `codex app-server` per account and calls `account/rateLimits/read`
+  (codex's own app-server method, not a separate web endpoint that codex-as calls itself). Each account has 20 seconds.
+- More detail and the flow charts: [docs/architecture.md](docs/architecture.md).
+
+## Caveats
+
+- **Resuming other accounts' conversations**: conversation files are shared, but the resume
+  picker (and `resume --last`) only lists conversations created by the current account (plus
+  old ones without an account mark). Resume another account's conversation by its ID:
+  `codex-as bob resume <ID>`. Looking a conversation up by *name* only searches the current
+  account's own database, so a conversation created by another account is expected to be
+  missing (not measured against a real codex yet).
+- **MCP logins** are stored per account (`-c mcp_oauth_credentials_store=file` →
+  `<account>/.credentials.json`) because the OS keyring is shared by all `CODEX_HOME`s. Log in
+  once per account: `codex-as alice mcp login <server>`. MCP logins that already live in the
+  keyring are not visible to non-default accounts. `logout` keeps `.credentials.json`; clear it with
+  `codex-as <name> mcp logout <server>`.
+- **Default account and keyring**: for the default account `list` only reads
+  `~/.codex/auth.json` (marked `(file only)`); if its credentials live in the keyring it shows
+  `NOT logged in (or stored in keyring)` or a stale file. `add <default>` decides "logged in?"
+  with `codex login status`, not with the file.
+- **Closing windows**: `logout`, `rm`, `rename` and re-login cannot stop codex windows that are
+  already open; their in-memory state may outlive the change, and a window opened on an account
+  that is then renamed/removed may recreate the old path (so new conversations land outside the
+  shared history). Close them first (the tool reminds you; `-y` does not skip the reminder).
+  Re-logging in as a different person of the same ChatGPT workspace may be accepted silently by
+  windows that stay open.
+- **Worktrees**: `codex --worktree` creates worktrees under the account's own `worktrees/`.
+  `rename` and `rm` refuse while that folder is non-empty (git records absolute paths and
+  uncommitted work may live there); `-y` does not override this.
+- **Hooks**: the trust record for a hook includes the file path, so each account may have to
+  trust shared hooks once.
+- **Shared `config.toml` effects**: `forced_chatgpt_workspace_id` / `forced_login_method` make
+  codex delete logins that do not match; a custom `model_provider` uses that provider's key
+  whatever account is chosen; `sqlite_home` makes all accounts share one database;
+  `OPENAI_FEDERATION_RULE_ID`-style variables set in `~/.codex/.env` are read by codex itself and
+  cannot be cleaned by codex-as. `codex logout` on a Bedrock setup edits the shared `config.toml`.
+- **Plain `codex`** (not through codex-as) is not protected: a daemon started in a dirty
+  environment can keep serving the wrong identity; run `codex app-server daemon stop` if in doubt.
+  If `CODEX_HOME` is set in your shell, plain `codex` uses it; codex-as ignores it and prints a note
+  when it points outside `~/.codex-accounts`.
+- **`usage`** relies on the experimental app-server interface and may break when codex changes.
+  Rate-limit contents of a *logged-in* account were only checked against the protocol schema,
+  not against real data. The "not logged in" answer is recognised by the server's error text
+  (`authentication required` and similar).
+- **Linux / macOS differences** are handled in `python3` (timeouts, process groups, real paths,
+  file modes); shell code uses only POSIX tools. Behaviour on macOS has not been verified.
+- **Terms of use**: codex-as only switches which login data codex reads on this machine. It does not check whether your usage complies with OpenAI's terms. OpenAI's Terms of Use forbid making your account available to anyone else and forbid attempts to circumvent rate limits. Please check them yourself, and do not rotate between several accounts to get around your usage quota. Terms of Use: https://openai.com/policies/row-terms-of-use/
+- `rm` lists the number of attachments and generated images that disappear with the account
+  folder; shared history and config in `~/.codex` are never touched.

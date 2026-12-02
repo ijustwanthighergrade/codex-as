@@ -1,0 +1,977 @@
+#!/usr/bin/env bash
+# codex-as — run OpenAI Codex CLI under one of several accounts, by name.
+#
+#   codex-as list                    show accounts and login status
+#   codex-as usage [name...]         show rate-limit usage (5h / weekly %) per account
+#   codex-as add <name> [login args] create account <name> and sign in (e.g. --device-auth on SSH hosts)
+#   codex-as <name> [codex args]     start codex as <name>   (e.g. codex-as alice resume)
+#   codex-as rename [-y] <old> <new> rename an account (not the default one)
+#   codex-as default                 show the default account (the one plain `codex` uses)
+#   codex-as logout <name>           sign an account out (keeps the account)
+#   codex-as rm [-y] <name>          remove an account entirely (shared history/config untouched)
+#
+# Layout (one place):  ~/.codex-accounts/
+#   <default> -> ~/.codex       default account: ANY entry here that is the same folder as ~/.codex
+#                               (checked by os.path.samefile, never by name)
+#   <name>/                     one real folder per other account. Holds its own auth.json and
+#                               everything not on the shared list. The shared list (config.toml,
+#                               sessions, history.jsonl, skills, rules, agents, AGENTS.md, hooks.json,
+#                               ...) is symlinks into ~/.codex. The account is selected with CODEX_HOME.
+set -euo pipefail
+
+case "$(uname -s 2>/dev/null || true)" in
+  MINGW*|MSYS*|CYGWIN*)
+    echo "codex-as is not supported on Windows" >&2
+    exit 1 ;;
+esac
+
+exec 3<&0   # keep the real stdin for interactive children (they are started in the background)
+
+MAIN="$HOME/.codex"
+BASE="$HOME/.codex-accounts"
+DEFAULT_NAME="${CODEX_AS_DEFAULT:-${USER:-$(id -un 2>/dev/null || echo default)}}"
+SCRUB_VARS=(CODEX_API_KEY CODEX_ACCESS_TOKEN CODEX_SQLITE_HOME OPENAI_FEDERATION_RULE_ID
+            OPENAI_IDENTITY_TOKEN_FILE OPENAI_IDENTITY_TOKEN_SOURCE OPENAI_SPIFFE_AUDIENCE OPENAI_SPIFFE_ID)
+SHARE_DIRS=(sessions archived_sessions thread-writer-locks skills rules agents themes)
+SHARE_OPT=(.env environments.toml AGENTS.md AGENTS.override.md hooks.json)
+
+DEFAULT_ACCT=""
+HELD_LOCKS=()
+JOBS=()
+WORK=""
+NEW_DIR=""
+GUARD_PID=""
+GUARD_RC=0
+INTERRUPT_MSG=""
+LOGIN_STATE=""
+CODEX_CMD=()
+CODEX_PRE=()
+
+# ---------------------------------------------------------------- embedded python (3.9 compatible)
+# Runs a command in its own process group with an optional deadline; kills the whole group on
+# timeout or when it receives INT/TERM/HUP. usage: runner SECS OUT ERR argv...  (OUT/ERR "-" = inherit)
+IFS= read -r -d '' PY_RUNNER <<'PYEOF' || true
+import os, signal, subprocess, sys, time
+
+limit = float(sys.argv[1])
+out, err, argv = sys.argv[2], sys.argv[3], sys.argv[4:]
+fo = None if out == "-" else open(out, "wb")
+fe = None if err == "-" else open(err, "wb")
+try:
+    p = subprocess.Popen(argv, stdout=fo, stderr=fe, start_new_session=True)
+except OSError as e:
+    sys.stderr.write("cannot run %s: %s\n" % (argv[0] if argv else "?", e))
+    sys.exit(127)
+
+
+def kill_group(sig):
+    try:
+        os.killpg(p.pid, sig)
+    except OSError:
+        pass
+
+
+def on_signal(signum, frame):
+    kill_group(signal.SIGTERM)
+    end = time.time() + 3
+    while p.poll() is None and time.time() < end:
+        time.sleep(0.05)
+    kill_group(signal.SIGKILL)
+    try:
+        p.wait(timeout=5)
+    except Exception:
+        pass
+    os._exit(128 + signum)
+
+
+for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(s, on_signal)
+
+deadline = time.time() + limit if limit > 0 else None
+while True:
+    code = p.poll()
+    if code is not None:
+        break
+    if deadline is not None and time.time() >= deadline:
+        kill_group(signal.SIGKILL)
+        p.wait()
+        sys.exit(124)
+    time.sleep(0.05)
+sys.exit(code if code >= 0 else 128 - code)
+PYEOF
+
+# One account's usage via `codex app-server` (JSON lines over stdio). Prints exactly one line.
+# usage: usage_py NAME SECS argv...
+IFS= read -r -d '' PY_USAGE <<'PYEOF' || true
+import json, os, queue, signal, subprocess, sys, threading, time
+from datetime import datetime
+
+name, limit, argv = sys.argv[1], float(sys.argv[2]), sys.argv[3:]
+proc = None
+
+
+def emit(msg, plan=None):
+    if plan is None:
+        print("%-20s %s" % (name, msg))
+    else:
+        print("%-20s %-7s %s" % (name, plan, msg))
+    sys.stdout.flush()
+
+
+def kill_group():
+    if proc is not None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def on_signal(signum, frame):
+    kill_group()
+    os._exit(128 + signum)
+
+
+def num(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return v
+
+
+def window_label(mins):
+    m = num(mins)
+    try:
+        if m is None or m <= 0 or m != int(m):
+            return ""
+        m = int(m)
+    except (ValueError, OverflowError):
+        return ""
+    if m == 300:
+        return "5h"
+    if m == 10080:
+        return "weekly"
+    if m % 1440 == 0:
+        return "%dd" % (m // 1440)
+    if m % 60 == 0:
+        return "%dh" % (m // 60)
+    return "%dm" % m
+
+
+def fmt_window(w):
+    if not isinstance(w, dict):
+        return None
+    used = num(w.get("usedPercent"))
+    if used is None:
+        return None
+    seg = "%.0f%%" % used
+    label = window_label(w.get("windowDurationMins"))
+    if label:
+        seg = label + " " + seg
+    r = num(w.get("resetsAt"))
+    if r is not None:
+        try:
+            seg += " (reset %s)" % datetime.fromtimestamp(r).strftime("%m/%d %H:%M")
+        except (OverflowError, OSError, ValueError):
+            pass
+    return seg
+
+
+def summarize(result):
+    if not isinstance(result, dict):
+        return "", []
+    items = []
+    by_id = result.get("rateLimitsByLimitId")
+    if isinstance(by_id, dict) and by_id:
+        keys = sorted(by_id, key=lambda k: (k != "codex", str(k)))
+        items = [(str(k), by_id[k]) for k in keys]
+    elif isinstance(result.get("rateLimits"), dict):
+        rl = result["rateLimits"]
+        lid = rl.get("limitId")
+        items = [(lid if isinstance(lid, str) and lid else "codex", rl)]
+    plan, parts = "", []
+    for key, snap in items:
+        if not isinstance(snap, dict):
+            continue
+        if not plan and isinstance(snap.get("planType"), str):
+            plan = snap["planType"]
+        segs = [s for s in (fmt_window(snap.get("primary")), fmt_window(snap.get("secondary"))) if s]
+        if segs:
+            parts.append("%s %s" % (key, " / ".join(segs)))
+    return plan, parts
+
+
+def first_line(s):
+    s = str(s).strip()
+    return s.splitlines()[0] if s else ""
+
+
+def error_line(err):
+    msg = first_line(err.get("message") if isinstance(err, dict) else err)
+    low = msg.lower()
+    for needle in ("authentication required", "not logged in", "please log in", "must be logged in"):
+        if needle in low:
+            return "NOT logged in"
+    return "error: " + msg
+
+
+def one():
+    global proc
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, on_signal)
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        return emit("error: cannot start codex: %s" % first_line(e))
+    q = queue.Queue()
+
+    def reader():
+        try:
+            for raw in proc.stdout:
+                try:
+                    q.put(json.loads(raw.decode("utf-8", "replace")))
+                except ValueError:
+                    continue
+        except Exception:
+            pass
+        q.put(None)
+
+    threading.Thread(target=reader, daemon=True).start()
+    deadline = time.time() + limit
+
+    def send(obj):
+        proc.stdin.write((json.dumps(obj) + "\n").encode())
+        proc.stdin.flush()
+
+    def wait_for(want):
+        while True:
+            left = deadline - time.time()
+            if left <= 0:
+                raise TimeoutError()
+            try:
+                m = q.get(timeout=left)
+            except queue.Empty:
+                raise TimeoutError()
+            if m is None:
+                raise EOFError()
+            if (isinstance(m, dict) and "method" not in m and type(m.get("id")) is int
+                    and m["id"] == want and ("result" in m or "error" in m)):
+                return m
+
+    try:
+        send({"id": 1, "method": "initialize",
+              "params": {"clientInfo": {"name": "codex-as", "title": "codex-as", "version": "1.0.0"}}})
+        r = wait_for(1)
+        if "error" in r:
+            return emit(error_line(r["error"]))
+        send({"method": "initialized"})
+        send({"id": 2, "method": "account/rateLimits/read"})
+        r = wait_for(2)
+    except TimeoutError:
+        return emit("timeout")
+    except EOFError:
+        return emit("error: codex app-server exited")
+    except OSError as e:
+        return emit("error: " + first_line(e))
+    finally:
+        kill_group()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+    if "error" in r:
+        return emit(error_line(r["error"]))
+    plan, parts = summarize(r.get("result"))
+    if not parts:
+        return emit("no quota data")
+    return emit("   ".join(parts), plan)
+
+
+try:
+    one()
+except Exception as e:
+    emit("error: " + first_line(e))
+PYEOF
+
+# ---------------------------------------------------------------- helpers
+dir_of() { printf '%s/%s\n' "$BASE" "$1"; }
+
+# What is BASE/<x>?  none | default (same folder as ~/.codex) | link (symlink elsewhere) | regular | other
+acct_kind() {
+  python3 - "$1" "$MAIN" <<'PYEOF'
+import os, sys
+p, main = sys.argv[1], sys.argv[2]
+if not os.path.lexists(p):
+    print("none")
+else:
+    try:
+        same = os.path.samefile(p, main)
+    except OSError:
+        same = False
+    if same:
+        print("default")
+    elif os.path.islink(p):
+        print("link")
+    elif os.path.isdir(p):
+        print("regular")
+    else:
+        print("other")
+PYEOF
+}
+
+# alive | dead | unknown, for the pid recorded in a lock
+lock_state() {
+  python3 - "$1" <<'PYEOF'
+import os, sys
+try:
+    with open(sys.argv[1]) as f:
+        pid = int(f.read().strip())
+except (OSError, ValueError):
+    print("unknown")
+    sys.exit(0)
+if pid <= 0:
+    print("unknown")
+    sys.exit(0)
+try:
+    os.kill(pid, 0)
+    print("alive")
+except ProcessLookupError:
+    print("dead")
+except PermissionError:
+    print("alive")
+except OSError:
+    print("unknown")
+PYEOF
+}
+
+# daemon stop must answer exit 0 and JSON {"status": "notRunning" | "stopped"}
+daemon_json_ok() {
+  python3 - "$1" <<'PYEOF'
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        d = json.loads(f.read())
+except (OSError, ValueError):
+    sys.exit(1)
+st = d.get("status") if isinstance(d, dict) else None
+sys.exit(0 if isinstance(st, str) and st in ("notRunning", "stopped") else 1)
+PYEOF
+}
+
+# login status text for list; never prints a key or token
+status_of() {
+  python3 - "$1/auth.json" "$2" <<'PYEOF'
+import base64, json, re, sys
+
+path, kind = sys.argv[1], sys.argv[2]
+
+
+def out(s):
+    print(s)
+    sys.exit(0)
+
+
+def clean(s):
+    return re.sub(r"[^\x20-\x7e]", "?", s)[:80]
+
+
+try:
+    with open(path) as f:
+        raw = f.read()
+except (FileNotFoundError, NotADirectoryError):
+    out("NOT logged in (or stored in keyring)" if kind == "default" else "NOT logged in")
+except OSError:
+    out("?")
+try:
+    data = json.loads(raw)
+except ValueError:
+    out("?")
+if not isinstance(data, dict):
+    out("?")
+names = {"apikey": "API key", "personalAccessToken": "personal access token",
+         "agentIdentity": "agent identity", "bedrockApiKey": "Bedrock", "bedrockAccessKeys": "Bedrock"}
+mode = data.get("auth_mode")
+if mode is None:
+    if data.get("personal_access_token"):
+        out("personal access token")
+    if data.get("bedrock_api_key") or data.get("bedrock_access_keys"):
+        out("Bedrock")
+    if data.get("OPENAI_API_KEY"):
+        out("API key")
+    mode = "chatgpt"
+if not isinstance(mode, str):
+    out("?")
+if mode in names:
+    out(names[mode])
+if mode not in ("chatgpt", "chatgptAuthTokens"):
+    out("?")
+tokens = data.get("tokens")
+idt = tokens.get("id_token") if isinstance(tokens, dict) else None
+parts = idt.split(".") if isinstance(idt, str) else []
+if len(parts) != 3:
+    out("?")
+try:
+    payload = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+except Exception:
+    out("?")
+if not isinstance(payload, dict):
+    out("?")
+email = payload.get("email")
+if not isinstance(email, str) or not email:
+    prof = payload.get("https://api.openai.com/profile")
+    email = prof.get("email") if isinstance(prof, dict) else None
+auth = payload.get("https://api.openai.com/auth")
+plan = auth.get("chatgpt_plan_type") if isinstance(auth, dict) else None
+res = ["logged-in"] + [clean(x) for x in (email, plan) if isinstance(x, str) and x]
+out("  ".join(res))
+PYEOF
+}
+
+name_status() {  # 0 ok, 1 bad format, 2 reserved
+  [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || return 1
+  case "$1" in
+    list|ls|usage|u|add|logout|rm|remove|rename|mv|default|help|-h|--help) return 2 ;;
+  esac
+  return 0
+}
+
+validate_name() {
+  local st=0
+  name_status "$1" || st=$?
+  case "$st" in
+    1) echo "bad name '$1': start with letter/digit/_, then letters, digits, . _ - only" >&2; exit 1 ;;
+    2) echo "name '$1' is reserved" >&2; exit 1 ;;
+  esac
+}
+
+check_default_name() {
+  local st=0
+  name_status "$DEFAULT_NAME" || st=$?
+  if [ "$st" != 0 ]; then
+    echo "default account name '$DEFAULT_NAME' is not a valid account name; set CODEX_AS_DEFAULT to a valid one (letters, digits, . _ -)" >&2
+    exit 1
+  fi
+}
+
+need_codex() {
+  command -v codex >/dev/null 2>&1 || { echo "codex not found on PATH" >&2; exit 1; }
+}
+
+ensure_work() {
+  if [ -z "$WORK" ]; then WORK=$(mktemp -d "${TMPDIR:-/tmp}/codex-as.XXXXXX"); fi
+}
+
+confirm() {
+  local ans=""
+  printf '%s [y/N] ' "$1" >&2
+  read -r ans || true   # EOF without a newline still leaves what was typed in $ans
+  [[ "$ans" =~ ^[Yy]$ ]]
+}
+
+remind_close() {
+  echo "Close all codex windows of '$1' first: a window left open keeps its old state in memory and may recreate paths." >&2
+}
+
+# ---------------------------------------------------------------- locks (one mkdir lock per account)
+lock_key() {  # name kind
+  if [ "$2" = default ]; then echo "@default"; else echo "$1"; fi
+}
+lock_path() { printf '%s/.lock-%s\n' "$BASE" "$1"; }
+lock_is_held() { [ -d "$(lock_path "$(lock_key "$1" "$2")")" ]; }
+
+lock_busy_msg() {  # key name
+  local lp pid
+  lp=$(lock_path "$1")
+  if [ "$(lock_state "$lp/pid")" = dead ]; then
+    pid=$(cat "$lp/pid" 2>/dev/null || echo "?")
+    echo "stale lock for '$2' (process $pid is gone): if no other codex-as is running, remove $lp and retry" >&2
+  else
+    echo "another codex-as is operating on '$2' (lock: $lp; if none is running, remove it)" >&2
+  fi
+}
+
+acquire_lock() {  # name
+  local n="$1" kind key lp h
+  kind=$(acct_kind "$(dir_of "$n")")
+  key=$(lock_key "$n" "$kind")
+  lp=$(lock_path "$key")
+  for h in ${HELD_LOCKS[@]+"${HELD_LOCKS[@]}"}; do
+    if [ "$h" = "$lp" ]; then return 0; fi
+  done
+  if mkdir "$lp" 2>/dev/null; then
+    HELD_LOCKS+=("$lp")
+    printf '%s\n' "$$" > "$lp/pid"
+  else
+    lock_busy_msg "$key" "$n"
+    exit 1
+  fi
+}
+
+release_lock() {  # only a lock whose pid file is ours
+  [ "$(cat "$1/pid" 2>/dev/null || true)" = "$$" ] || return 0
+  rm -f "$1/pid"
+  rmdir "$1" 2>/dev/null || true
+}
+
+cleanup() {
+  local l
+  for l in ${HELD_LOCKS[@]+"${HELD_LOCKS[@]}"}; do release_lock "$l"; done
+  HELD_LOCKS=()
+  if [ -n "$NEW_DIR" ] && [ -d "$NEW_DIR" ] && [ ! -L "$NEW_DIR" ]; then rm -rf -- "$NEW_DIR"; fi
+  if [ -n "$WORK" ]; then rm -rf -- "$WORK"; fi
+}
+
+on_signal() {  # exit code
+  local j
+  trap '' INT TERM HUP
+  if [ -n "$GUARD_PID" ]; then
+    kill -TERM "$GUARD_PID" 2>/dev/null || true
+    wait "$GUARD_PID" 2>/dev/null || true
+  fi
+  for j in ${JOBS[@]+"${JOBS[@]}"}; do kill -TERM "$j" 2>/dev/null || true; done
+  for j in ${JOBS[@]+"${JOBS[@]}"}; do wait "$j" 2>/dev/null || true; done
+  echo >&2
+  echo "interrupted${INTERRUPT_MSG:+: $INTERRUPT_MSG}" >&2
+  exit "$1"
+}
+
+# ---------------------------------------------------------------- running codex (the only place that builds its environment)
+# Sets CODEX_CMD (env ... codex) and CODEX_PRE (-c ... flags) for an account folder of the given kind.
+codex_cmd() {  # dir kind
+  local d="$1" v
+  CODEX_CMD=(env)
+  CODEX_PRE=()
+  if [ "$2" = default ]; then
+    CODEX_CMD+=(-u CODEX_HOME)
+    for v in "${SCRUB_VARS[@]}"; do CODEX_CMD+=(-u "$v"); done
+  else
+    for v in "${SCRUB_VARS[@]}"; do CODEX_CMD+=(-u "$v"); done
+    CODEX_CMD+=(CODEX_HOME="$d")   # env wants its -u options before NAME=value
+    CODEX_PRE=(-c cli_auth_credentials_store=file -c mcp_oauth_credentials_store=file)
+  fi
+  CODEX_CMD+=(codex)
+}
+
+# Run a command via the python runner in the background and wait, so traps can fire at once.
+# usage: guard_run SECS OUT ERR TTY argv...   (TTY=1: pass the real stdin through)  -> GUARD_RC
+guard_run() {
+  local secs="$1" out="$2" err="$3" tty="$4"
+  shift 4
+  GUARD_RC=0
+  if [ "$tty" = 1 ]; then
+    python3 -c "$PY_RUNNER" "$secs" "$out" "$err" "$@" <&3 &
+  else
+    python3 -c "$PY_RUNNER" "$secs" "$out" "$err" "$@" </dev/null &
+  fi
+  GUARD_PID=$!
+  wait "$GUARD_PID" || GUARD_RC=$?
+  GUARD_PID=""
+}
+
+# Is the account logged in?  -> LOGIN_STATE = in | out | err   (exit 0 / exit 1 + "Not logged in" / anything else)
+login_state() {  # dir kind
+  ensure_work
+  codex_cmd "$1" "$2"
+  guard_run 15 "$WORK/lout" "$WORK/lerr" 0 "${CODEX_CMD[@]}" ${CODEX_PRE[@]+"${CODEX_PRE[@]}"} login status
+  if [ "$GUARD_RC" = 0 ]; then LOGIN_STATE=in
+  elif [ "$GUARD_RC" = 1 ] && grep -q 'Not logged in' "$WORK/lerr"; then LOGIN_STATE=out
+  else LOGIN_STATE=err; fi
+}
+
+# Stop the account's daemon; anything but exit 0 + status notRunning/stopped aborts.
+stop_daemon() {  # name dir kind
+  ensure_work
+  codex_cmd "$2" "$3"
+  guard_run 15 "$WORK/dout" "$WORK/derr" 0 "${CODEX_CMD[@]}" ${CODEX_PRE[@]+"${CODEX_PRE[@]}"} app-server daemon stop
+  if [ "$GUARD_RC" = 0 ] && daemon_json_ok "$WORK/dout"; then return 0; fi
+  echo "could not stop the codex daemon of '$1' (exit $GUARD_RC); nothing else was touched:" >&2
+  cat "$WORK/dout" "$WORK/derr" >&2 2>/dev/null || true
+  exit 1
+}
+
+# ---------------------------------------------------------------- shared files
+link_one() {  # dir name
+  local dst="$1/$2" bak k
+  if [ -L "$dst" ]; then return 0; fi
+  if [ -e "$dst" ]; then
+    bak="$dst.local-$(date +%s)"
+    k=0
+    while [ -e "$bak" ] || [ -L "$bak" ]; do k=$((k + 1)); bak="$dst.local-$(date +%s)-$k"; done
+    mv -- "$dst" "$bak"
+    echo "note: existing '$dst' moved aside to '$bak' (now a symlink to $MAIN/$2)" >&2
+  fi
+  ln -s "$MAIN/$2" "$dst"
+}
+
+link_shared() {
+  local d="$1" kind f g dst
+  kind=$(acct_kind "$d")
+  if [ "$kind" != regular ]; then
+    echo "refusing to link into '$d': not a regular account folder" >&2
+    exit 1
+  fi
+  # drop dead links that point into ~/.codex (config.toml may dangle on purpose)
+  (
+    shopt -s nullglob dotglob
+    for dst in "$d"/*; do
+      if [ -L "$dst" ] && [ ! -e "$dst" ] && [ "${dst##*/}" != config.toml ]; then
+        case "$(readlink "$dst")" in "$MAIN"/*) rm -f -- "$dst" ;; esac
+      fi
+    done
+  )
+  for f in "${SHARE_DIRS[@]}"; do
+    if [ ! -e "$MAIN/$f" ] && [ ! -L "$MAIN/$f" ]; then (umask 077; mkdir -p "$MAIN/$f"); fi
+    if [ -d "$MAIN/$f" ]; then link_one "$d" "$f"; fi
+  done
+  if [ ! -e "$MAIN/history.jsonl" ] && [ ! -L "$MAIN/history.jsonl" ]; then (umask 077; : > "$MAIN/history.jsonl"); fi
+  link_one "$d" history.jsonl
+  link_one "$d" config.toml
+  for f in "${SHARE_OPT[@]}"; do
+    if [ -e "$MAIN/$f" ]; then link_one "$d" "$f"; fi
+  done
+  shopt -s nullglob
+  for g in "$MAIN"/*.config.toml; do link_one "$d" "${g##*/}"; done
+  shopt -u nullglob
+}
+
+check_worktrees() {  # dir name
+  local w="$1/worktrees"
+  if [ ! -e "$w" ] && [ ! -L "$w" ]; then return 0; fi
+  if [ -d "$w" ] && [ ! -L "$w" ] && [ -z "$(ls -A "$w" 2>/dev/null)" ]; then return 0; fi
+  echo "refusing: '$2' has codex git worktrees (git records absolute paths, and uncommitted work may live there):" >&2
+  if [ -d "$w" ] && [ ! -L "$w" ]; then ls -A "$w" | while IFS= read -r e; do echo "  $w/$e" >&2; done; else echo "  $w" >&2; fi
+  exit 1
+}
+
+# ---------------------------------------------------------------- startup
+warn_outer_home() {
+  if [ -n "${CODEX_HOME:-}" ]; then
+    case "$CODEX_HOME" in
+      "$BASE"/*) ;;
+      *) echo "note: CODEX_HOME=$CODEX_HOME is set outside $BASE; codex-as ignores it (plain 'codex' will still use it)" >&2 ;;
+    esac
+  fi
+}
+
+init() {
+  local e
+  check_default_name
+  warn_outer_home
+  (umask 077; mkdir -p "$BASE")
+  chmod 700 "$BASE"
+  if [ ! -e "$MAIN" ] && [ ! -L "$MAIN" ]; then (umask 077; mkdir -p "$MAIN"); fi
+  trap cleanup EXIT
+  trap 'on_signal 130' INT
+  trap 'on_signal 143' TERM
+  trap 'on_signal 129' HUP
+  DEFAULT_ACCT=""
+  for e in "$BASE"/*; do
+    if [ ! -e "$e" ] && [ ! -L "$e" ]; then continue; fi
+    if [ "$(acct_kind "$e")" = default ]; then DEFAULT_ACCT="${e##*/}"; break; fi
+  done
+  if [ -z "$DEFAULT_ACCT" ]; then
+    if [ -e "$BASE/$DEFAULT_NAME" ] || [ -L "$BASE/$DEFAULT_NAME" ]; then
+      echo "note: default name '$DEFAULT_NAME' is taken by a regular account; set CODEX_AS_DEFAULT to another name" >&2
+    else
+      ln -s "$MAIN" "$BASE/$DEFAULT_NAME"
+      DEFAULT_ACCT="$DEFAULT_NAME"
+    fi
+  fi
+}
+
+# Any argument equal to logout, or login not followed by status, is refused
+# (except right after `mcp`: that is MCP server login/logout)
+blocks_login() {
+  local args=("$@") n=$# i a prev next
+  for ((i = 0; i < n; i++)); do
+    a="${args[$i]}"
+    prev=""
+    if [ "$i" -gt 0 ]; then prev="${args[$((i - 1))]}"; fi
+    if [ "$prev" = mcp ]; then continue; fi
+    case "$a" in
+      logout) return 0 ;;
+      login)
+        next=""
+        if [ $((i + 1)) -lt "$n" ]; then next="${args[$((i + 1))]}"; fi
+        if [ "$next" != status ]; then return 0; fi ;;
+    esac
+  done
+  return 1
+}
+
+# ---------------------------------------------------------------- commands
+cmd_list() {
+  local e n kind tag
+  init
+  for e in "$BASE"/*; do
+    if [ ! -e "$e" ] && [ ! -L "$e" ]; then continue; fi
+    n="${e##*/}"
+    kind=$(acct_kind "$e")
+    tag=""
+    case "$kind" in
+      default) tag="  (default) (file only)" ;;
+      regular) ;;
+      *) printf "%-16s %s\n" "$n" "? (not a codex-as account: symlink elsewhere or not a folder)"; continue ;;
+    esac
+    printf "%-16s %s%s\n" "$n" "$(status_of "$e" "$kind")" "$tag"
+  done
+}
+
+cmd_usage() {
+  local names=() n d kind e i=0 k j
+  for n in "$@"; do validate_name "$n"; names+=("$n"); done
+  need_codex
+  init
+  if [ ${#names[@]} -eq 0 ]; then
+    for e in "$BASE"/*; do
+      if [ -e "$e" ] || [ -L "$e" ]; then names+=("${e##*/}"); fi
+    done
+  fi
+  ensure_work
+  mkdir "$WORK/u"
+  for n in ${names[@]+"${names[@]}"}; do
+    d=$(dir_of "$n")
+    kind=$(acct_kind "$d")
+    case "$kind" in
+      none) printf "%-20s %s\n" "$n" "no account '$n'" > "$WORK/u/$i.out" ;;
+      link|other) printf "%-20s %s\n" "$n" "not a codex-as account (symlink elsewhere or not a folder)" > "$WORK/u/$i.out" ;;
+      *)
+        if lock_is_held "$n" "$kind"; then   # usage: skip locked accounts
+          printf "%-20s %s\n" "$n" "locked" > "$WORK/u/$i.out"
+        else
+          if [ "$kind" = regular ]; then link_shared "$d"; fi
+          codex_cmd "$d" "$kind"
+          python3 -c "$PY_USAGE" "$n" 20 "${CODEX_CMD[@]}" ${CODEX_PRE[@]+"${CODEX_PRE[@]}"} app-server > "$WORK/u/$i.out" 2>/dev/null </dev/null &
+          JOBS+=($!)
+        fi ;;
+    esac
+    i=$((i + 1))
+  done
+  for j in ${JOBS[@]+"${JOBS[@]}"}; do wait "$j" || true; done
+  JOBS=()
+  for ((k = 0; k < i; k++)); do cat "$WORK/u/$k.out" 2>/dev/null || true; done
+}
+
+cmd_add() {
+  if [ $# -lt 1 ]; then echo "usage: codex-as add <name> [codex login args]" >&2; exit 1; fi
+  local n="$1" d kind new=0
+  shift
+  validate_name "$n"
+  need_codex
+  init
+  acquire_lock "$n"
+  d=$(dir_of "$n")
+  kind=$(acct_kind "$d")
+  case "$kind" in
+    link|other)
+      echo "'$n' is not a codex-as account (symlink elsewhere or not a folder) — refusing" >&2
+      exit 1 ;;
+    none)
+      new=1
+      kind=regular
+      (umask 077; mkdir "$d")
+      chmod 700 "$d"
+      NEW_DIR="$d"
+      link_shared "$d"
+      echo "Account '$n' created at $d — signing in..." ;;
+    regular) link_shared "$d" ;;
+  esac
+  if [ "$new" = 0 ]; then
+    login_state "$d" "$kind"
+    case "$LOGIN_STATE" in
+      err)
+        echo "could not tell whether '$n' is logged in (codex login status exit $GUARD_RC); nothing was touched:" >&2
+        cat "$WORK/lout" "$WORK/lerr" >&2 2>/dev/null || true
+        exit 1 ;;
+      in)
+        echo "The existing login of '$n' will be signed out first by codex login, and cancelling afterwards does not bring it back." >&2
+        confirm "Sign in again as '$n'?" || { echo "cancelled" >&2; exit 1; } ;;
+    esac
+    stop_daemon "$n" "$d" "$kind"
+  fi
+  if [ "$new" = 1 ]; then
+    INTERRUPT_MSG="the new account folder was removed"
+  else
+    INTERRUPT_MSG="the previous login of '$n' was already signed out by codex login"
+  fi
+  codex_cmd "$d" "$kind"
+  guard_run 0 - - 1 "${CODEX_CMD[@]}" ${CODEX_PRE[@]+"${CODEX_PRE[@]}"} login "$@"
+  if [ "$GUARD_RC" != 0 ]; then
+    echo "codex login failed (exit $GUARD_RC)" >&2
+    if [ "$new" = 1 ]; then echo "the new account folder was removed" >&2
+    else echo "note: the previous login of '$n' is gone (codex login signs it out before starting); run codex-as add $n again" >&2; fi
+    exit 1
+  fi
+  INTERRUPT_MSG=""
+  if [ ! -f "$d/auth.json" ]; then
+    if [ "$kind" = default ]; then
+      echo "note: no auth.json after login; the credentials may be stored in the OS keyring" >&2
+    else
+      echo "codex login returned 0 but wrote no auth.json" >&2
+      if [ "$new" = 1 ]; then echo "the new account folder was removed" >&2
+      else echo "note: the previous login of '$n' is gone; run codex-as add $n again" >&2; fi
+      exit 1
+    fi
+  fi
+  NEW_DIR=""
+  printf "%-16s %s\n" "$n" "$(status_of "$d" "$kind")"
+}
+
+cmd_rename() {
+  local yes=0 old new od nd okind
+  if [ "${1:-}" = "-y" ]; then yes=1; shift; fi
+  if [ $# -ne 2 ]; then echo "usage: codex-as rename [-y] <old> <new>" >&2; exit 1; fi
+  old="$1"; new="$2"
+  validate_name "$old"
+  validate_name "$new"
+  if [ "$old" = "$new" ]; then echo "same name '$old'" >&2; exit 1; fi
+  need_codex
+  init
+  od=$(dir_of "$old"); nd=$(dir_of "$new")
+  acquire_lock "$old"
+  acquire_lock "$new"
+  okind=$(acct_kind "$od")
+  if [ "$okind" = none ]; then echo "no account '$old'" >&2; exit 1; fi
+  if [ -e "$nd" ] || [ -L "$nd" ]; then echo "account '$new' already exists" >&2; exit 1; fi
+  case "$okind" in
+    default)
+      echo "'$old' is the default account (same folder as $MAIN) and cannot be renamed; to change the name used for it set CODEX_AS_DEFAULT" >&2
+      exit 1 ;;
+    link|other)
+      echo "'$old' is not a codex-as account (symlink elsewhere or not a folder) — refusing" >&2
+      exit 1 ;;
+  esac
+  check_worktrees "$od" "$old"
+  remind_close "$old"
+  if [ "$yes" != 1 ]; then
+    confirm "Rename '$old' to '$new'?" || { echo "cancelled" >&2; exit 1; }
+  fi
+  stop_daemon "$old" "$od" "$okind"
+  if [ -e "$nd" ] || [ -L "$nd" ]; then   # re-check: mv would move $old INTO an existing folder
+    echo "account '$new' appeared while renaming; not renaming" >&2
+    exit 1
+  fi
+  mv -- "$od" "$nd"
+  echo "renamed '$old' -> '$new'"
+}
+
+cmd_default() {
+  if [ $# -gt 0 ]; then
+    echo "codex-as default <name> is not supported in this version; to change the name shown for the default account set CODEX_AS_DEFAULT" >&2
+    exit 1
+  fi
+  init
+  if [ -n "$DEFAULT_ACCT" ]; then echo "$DEFAULT_ACCT"; else echo "(none: default name '$DEFAULT_NAME' is taken by a regular account)"; fi
+}
+
+cmd_logout() {
+  if [ $# -ne 1 ]; then echo "usage: codex-as logout <name>" >&2; exit 1; fi
+  local n="$1" d kind
+  validate_name "$n"
+  need_codex
+  init
+  acquire_lock "$n"
+  d=$(dir_of "$n")
+  kind=$(acct_kind "$d")
+  case "$kind" in
+    none) echo "no account '$n'" >&2; exit 1 ;;
+    default)
+      echo "refusing to log out the default account; to log it out run 'codex logout' directly" >&2
+      exit 1 ;;
+    link|other)
+      echo "'$n' is not a codex-as account (symlink elsewhere or not a folder) — refusing" >&2
+      exit 1 ;;
+  esac
+  remind_close "$n"
+  stop_daemon "$n" "$d" "$kind"
+  codex_cmd "$d" "$kind"
+  guard_run 0 - - 0 "${CODEX_CMD[@]}" ${CODEX_PRE[@]+"${CODEX_PRE[@]}"} logout
+  if [ "$GUARD_RC" != 0 ]; then echo "codex logout failed (exit $GUARD_RC); nothing was deleted" >&2; exit 1; fi
+  echo "logged out '$n' (account kept; codex-as add $n to sign in again)"
+  echo "note: MCP server logins (.credentials.json) are kept; to clear one: codex-as $n mcp logout <server>" >&2
+  echo "note: with a Bedrock setup, codex logout may edit the shared config.toml" >&2
+}
+
+count_files() { { find "$1" -type f 2>/dev/null || true; } | wc -l | tr -d ' '; }
+
+cmd_rm() {
+  local yes=0 n d kind x summary=""
+  if [ "${1:-}" = "-y" ]; then yes=1; shift; fi
+  if [ $# -ne 1 ]; then echo "usage: codex-as rm [-y] <name>" >&2; exit 1; fi
+  n="$1"
+  validate_name "$n"
+  need_codex
+  init
+  acquire_lock "$n"
+  d=$(dir_of "$n")
+  kind=$(acct_kind "$d")
+  case "$kind" in
+    none) echo "no account '$n'" >&2; exit 1 ;;
+    default) echo "refusing to remove the default account" >&2; exit 1 ;;
+    link|other)
+      echo "'$n' is not a codex-as account (symlink elsewhere or not a folder) — refusing" >&2
+      exit 1 ;;
+  esac
+  remind_close "$n"
+  check_worktrees "$d" "$n"   # rm: -y does not override this
+  if [ "$yes" != 1 ]; then
+    for x in attachments generated_images visualizations; do
+      summary="$summary${summary:+, }$x ($(count_files "$d/$x") files)"
+    done
+    echo "Removing '$n' deletes its folder $d, including: $summary" >&2
+    echo "(shared history, config and sessions in $MAIN are kept)" >&2
+    confirm "Remove account '$n'?" || { echo "cancelled" >&2; exit 1; }
+  fi
+  stop_daemon "$n" "$d" "$kind"
+  codex_cmd "$d" "$kind"
+  guard_run 0 - - 0 "${CODEX_CMD[@]}" ${CODEX_PRE[@]+"${CODEX_PRE[@]}"} logout
+  if [ "$GUARD_RC" != 0 ]; then echo "codex logout failed (exit $GUARD_RC); nothing was deleted" >&2; exit 1; fi   # rm: logout failed
+  if [ -d "$d" ] && [ ! -L "$d" ]; then rm -rf -- "$d" 2>/dev/null || true; fi   # removes the symlinks themselves, never their targets
+  if [ -e "$d" ] || [ -L "$d" ]; then
+    echo "could not remove everything; what is left:" >&2
+    find "$d" 2>/dev/null | sed 's/^/  /' >&2
+    echo "fix the cause and run: codex-as rm -y $n" >&2
+    exit 1
+  fi
+  echo "removed '$n'"
+}
+
+cmd_launch() {
+  local n="$1" d kind nd=()
+  shift
+  validate_name "$n"
+  need_codex
+  init
+  d=$(dir_of "$n")
+  kind=$(acct_kind "$d")
+  case "$kind" in
+    none) echo "no account '$n' — run: codex-as add $n" >&2; exit 1 ;;
+    link|other)
+      echo "'$n' is not a codex-as account (symlink elsewhere or not a folder) — refusing" >&2
+      exit 1 ;;
+  esac
+  if lock_is_held "$n" "$kind"; then lock_busy_msg "$(lock_key "$n" "$kind")" "$n"; exit 1; fi
+  if blocks_login "$@"; then
+    echo "login/logout through codex-as: account sign-in is 'codex-as add $n' (sign-out: 'codex-as logout $n'); MCP server login must be written as: mcp login <server>" >&2
+    exit 1
+  fi
+  if [ "$kind" = regular ]; then link_shared "$d"; fi
+  codex_cmd "$d" "$kind"
+  nd=(--no-daemon)
+  case "${1:-}" in queue|app-server|remote-control) nd=() ;; esac
+  exec "${CODEX_CMD[@]}" ${nd[@]+"${nd[@]}"} ${CODEX_PRE[@]+"${CODEX_PRE[@]}"} "$@"
+}
+
+command -v python3 >/dev/null 2>&1 || { echo "python3 not found on PATH" >&2; exit 1; }
+
+cmd="${1:-list}"
+case "$cmd" in
+  list|ls) cmd_list ;;
+  usage|u) shift; cmd_usage "$@" ;;
+  add) shift; cmd_add "$@" ;;
+  rename|mv) shift; cmd_rename "$@" ;;
+  default) shift; cmd_default "$@" ;;
+  logout) shift; cmd_logout "$@" ;;
+  rm|remove) shift; cmd_rm "$@" ;;
+  -h|--help|help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) cmd_launch "$@" ;;
+esac
