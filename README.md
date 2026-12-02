@@ -105,6 +105,13 @@ autoload -Uz compinit && compinit
   uncommitted work may live there); `-y` does not override this.
 - **Hooks**: the trust record for a hook includes the file path, so each account may have to
   trust shared hooks once.
+- **Importing another agent's setup**: in a non-default account the account-level
+  `AGENTS.md` and `hooks.json` are links to the files in `~/.codex`, and codex skips any
+  import target that is not a plain, empty file, so it neither offers nor performs those
+  imports there (measured with codex 0.172.0). Run the import from plain `codex` (the default
+  account); every account then sees the result through the shared files. Other import items
+  (config, skills, MCP servers, ...) were not checked against links, so import them from the
+  default account too.
 - **Shared `config.toml` effects**: `forced_chatgpt_workspace_id` / `forced_login_method` make
   codex delete logins that do not match; a custom `model_provider` uses that provider's key
   whatever account is chosen; `sqlite_home` makes all accounts share one database;
