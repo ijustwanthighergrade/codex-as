@@ -1,21 +1,24 @@
 # codex-as
 
-Run OpenAI Codex CLI under several accounts, picked by account name, with one shared
-configuration and conversation history.
+English | [繁體中文](README.zh-TW.md)
+
+Use OpenAI Codex CLI with more than one account on the same computer, and switch between them
+by name.
+
+## What is this for?
+
+The `codex` command signs in to **one** ChatGPT account at a time. If you have two accounts (say,
+one for work and one personal), switching means logging out and logging in again every time.
+
+codex-as gives every account its own sign-in, while all accounts keep sharing the same settings
+and conversation history. Think of it as one desk with a separate key for each person: the key
+decides who you are, the desk stays the same.
 
 ```bash
-codex-as list                    # accounts and login status (reads auth.json only, no network)
-codex-as usage [name...]         # 5h / weekly rate-limit usage % and reset time per account
-codex-as add <name> [login args] # create account and sign in; also re-login. e.g. --device-auth on SSH hosts
-codex-as <name> [codex args]     # start codex as <name>, e.g. codex-as alice resume
-codex-as rename [-y] <old> <new> # rename an account (not the default one)
-codex-as default                 # show the default account (the one plain `codex` uses)
-codex-as logout <name>           # sign out, keep the account
-codex-as rm [-y] <name>          # remove the account entirely (asks first unless -y)
+codex-as add work     # sign in a second account and call it "work"
+codex-as work         # start codex as "work"
+codex                 # plain codex still uses your original account, as before
 ```
-
-Tab completion covers subcommands and account names. `codex-as default <name>` (switching
-which account plain `codex` uses) is **not** supported in this version.
 
 ## Install
 
@@ -28,7 +31,8 @@ Requires `bash`, `python3` (3.9 or newer) and `codex` on `PATH`. Linux and macOS
 on Windows (Git Bash / MSYS / Cygwin) `codex-as` exits immediately without touching anything.
 Tab completion needs bash-completion. The script runs on macOS's stock bash 3.2.
 
-On macOS, `install.sh` also installs a zsh completion: if Homebrew is present it lands in
+`install.sh` puts a link to the cloned folder in `~/.local/bin`, so keep the cloned folder where
+it is. On macOS, `install.sh` also installs a zsh completion: if Homebrew is present it lands in
 its `site-functions`; otherwise it goes to `~/.local/share/zsh/site-functions` and that
 directory has to be put on `fpath` in `~/.zshrc`:
 
@@ -38,7 +42,81 @@ fpath=(~/.local/share/zsh/site-functions $fpath)
 autoload -Uz compinit && compinit
 ```
 
+## Quick start
+
+1. **Check what you already have.** Your existing `codex` login becomes the *default account*,
+   listed under your login name:
+
+   ```bash
+   codex-as list
+   ```
+
+2. **Add another account.** Pick a short name (letters, digits, `.`, `_`, `-`). codex's own
+   sign-in then starts, normally in your web browser; on a machine without a browser (for
+   example over SSH) add `--device-auth`:
+
+   ```bash
+   codex-as add work
+   codex-as add work --device-auth
+   ```
+
+3. **Start codex as that account.** Everything after the name is passed to codex unchanged:
+
+   ```bash
+   codex-as work
+   codex-as work resume
+   ```
+
+4. **See how much of each account's limit is used:**
+
+   ```bash
+   codex-as usage
+   ```
+
+   Each line shows the account name, its plan, then the used percentage and reset time of
+   each limit window, for example:
+
+   ```text
+   work                 plus    codex 5h 12% (reset 12/03 14:00) / weekly 3% (reset 12/08 09:00)
+   ```
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `codex-as list` (or just `codex-as`) | Show every account and whether it is signed in. Reads files only, no network. |
+| `codex-as usage [name...]` | Show the 5-hour and weekly limit usage and reset time of each account. |
+| `codex-as add <name> [login options]` | Create an account and sign in. Run it again to sign in again. |
+| `codex-as <name> [codex options]` | Start codex as that account, e.g. `codex-as work resume`. |
+| `codex-as rename [-y] <old> <new>` | Rename an account (not the default one). |
+| `codex-as default` | Show which account is the default (the one plain `codex` uses). |
+| `codex-as logout <name>` | Sign the account out but keep it. |
+| `codex-as rm [-y] <name>` | Remove the account completely. Asks first unless `-y` is given. |
+
+Short forms: `ls` = `list`, `u` = `usage`, `mv` = `rename`, `remove` = `rm`. Tab completion
+covers subcommands and account names. Changing which account plain `codex` uses
+(`codex-as default <name>`) is **not** supported in this version.
+
+## Everyday tasks
+
+- **Use two accounts at the same time**: open two terminals and run `codex-as <one>` in the first
+  and `codex-as <other>` in the second.
+- **Continue a conversation that another account started**: use its conversation ID, for example
+  `codex-as work resume <ID>`. The resume menu only lists conversations started by the current
+  account (see Caveats).
+- **Log in to an MCP server** (a tool server that codex can use, such as an issue tracker) for
+  one account: `codex-as work mcp login <server>`. Each account logs in separately.
+- **Sign in to `codex` itself**: always through `codex-as add <name>`; `codex-as <name> login` is
+  refused so that a login never lands in the wrong account.
+- **Close codex windows first** before `rename`, `logout` or `rm`; the tool reminds you.
+- **Uninstall**: remove your extra accounts with `codex-as rm <name>`, then delete the links
+  that `install.sh` listed when it finished (`installed: ...`: `~/.local/bin/codex-as` and the
+  completion files) and the cloned folder. Do not delete things inside `~/.codex-accounts`
+  by hand: the default account's entry there points to your real `~/.codex`.
+
 ## How it works
+
+You do not need this section to use codex-as; it is for when you want to know what happens.
 
 - One folder per account under `~/.codex-accounts/<name>/`, selected by setting `CODEX_HOME`
   to it. Only an explicit allow-list is shared (symlinks into `~/.codex`): `config.toml`,
@@ -76,6 +154,8 @@ autoload -Uz compinit && compinit
 - More detail and the flow charts: [docs/architecture.md](docs/architecture.md).
 
 ## Caveats
+
+Things that may surprise you, and what to do about them.
 
 - **Resuming other accounts' conversations**: conversation files are shared, but the resume
   picker (and `resume --last`) only lists conversations created by the current account (plus
