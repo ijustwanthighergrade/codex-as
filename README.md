@@ -79,10 +79,12 @@ autoload -Uz compinit && compinit
 
 - **Resuming other accounts' conversations**: conversation files are shared, but the resume
   picker (and `resume --last`) only lists conversations created by the current account (plus
-  old ones without an account mark). Resume another account's conversation by its ID:
-  `codex-as bob resume <ID>`. Looking a conversation up by *name* only searches the current
-  account's own database, so a conversation created by another account is expected to be
-  missing (not measured against a real codex yet).
+  old ones without an account mark). Resume another account's conversation by its **ID**:
+  `codex-as bob resume <ID>`; this works across accounts. Looking a conversation up by *name*
+  is not reliable across accounts (measured with codex 0.172.0): a name given to a
+  conversation is stored only in the creating account's own `session_index.jsonl`, so other
+  accounts never find it, and the default name (the first message) is found only if the
+  conversation is already in the current account's own database.
 - **MCP logins** are stored per account (`-c mcp_oauth_credentials_store=file` →
   `<account>/.credentials.json`) because the OS keyring is shared by all `CODEX_HOME`s. Log in
   once per account: `codex-as alice mcp login <server>`. MCP logins that already live in the

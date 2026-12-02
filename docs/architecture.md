@@ -246,8 +246,8 @@ flowchart TD
 ```
 
 - 選單的篩選：`tui/src/resume_picker.rs:2633`；`--last` 同樣有篩（`tui/src/lib.rs:866`）。列表的差別見下表［實測］。
-- 用名稱找不篩帳號：`tui/src/named_session_lookup.rs:68`、`exec/src/lib.rs:2254`。但它只查資料庫、不掃對話檔（`tui/src/named_session_lookup.rs:86` `use_state_db_only: true`；`thread-store/src/local/list_threads.rs:319-348`），而資料庫各帳號私有。資料庫的回填只做一次，做完就跳過（`rollout/src/metadata.rs:227-228`），所以別的帳號之後新建的對話，多半不在自己的資料庫裡［原始碼＋推論；讀取時的修補 `rollout/src/state_db.rs:616` 何時會補進來沒追完］。**跨帳號請用對話 ID**；名稱查找的實際結果還沒用真 codex 量過［未查證］。API key 登入看得到全部（`app-server/src/request_processors/thread_processor.rs:6186`）。圖中「有，是 bob」這條沒有量到，因為實測時沒登入［原始碼］。
-- 用 ID 恢復這條只讀過 `app-server/src/request_processors/thread_resume_account.rs:18-22`、`features/src/lib.rs:1167-1171`［原始碼］。
+- 用名稱找不篩帳號：`tui/src/named_session_lookup.rs:68`、`exec/src/lib.rs:2254`。但它只查資料庫、不掃對話檔（`tui/src/named_session_lookup.rs:86` `use_state_db_only: true`；`thread-store/src/local/list_threads.rs:319-348`），而資料庫各帳號私有。資料庫的回填只做一次，做完就跳過（`rollout/src/metadata.rs:227-228`），所以別的帳號之後新建的對話，多半不在自己的資料庫裡［原始碼＋推論；讀取時的修補 `rollout/src/state_db.rs:616` 何時會補進來沒追完］。**跨帳號請用對話 ID**。用真 codex 0.172.0 量到的名稱查找結果［實測，未登入、對話檔是手寫的］：自己取的名稱只寫在建立者帳號自己的 `session_index.jsonl`，別的帳號一律找不到；沒取名時的預設名稱（第一句話）只有在那段對話已經進了自己帳號的資料庫時才找得到；用 ID 則跨帳號都找得到，而且讀的同時會把那段對話補進自己帳號的資料庫。API key 登入看得到全部（`app-server/src/request_processors/thread_processor.rs:6186`）。圖中「有，是 bob」這條：用 app-server 的列表與手寫的建立者標記量到會列出［實測，未登入］；真 codex 實際怎麼寫建立者標記沒量到。
+- 用 ID 恢復這條依據 `app-server/src/request_processors/thread_resume_account.rs:18-22`、`features/src/lib.rs:1167-1171`［原始碼］；`cli_resume_account_check` 打開後，用 ID 恢復別的帳號建的對話會被拒絕，訊息是 "This thread was created with a different ChatGPT account or workspace. Sign in with the original account to resume it."［實測，未登入］。
 - 這是 codex 的規則。codex-as 不改對話檔去繞過它［設計］。
 
 我用兩個共用 sessions 的 `CODEX_HOME`、假帳號資料、未登入狀態量到［實測，Windows junction，不是 symlink］：
